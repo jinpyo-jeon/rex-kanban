@@ -29,6 +29,9 @@ function route(session) {
   if (host===undefined || (host && host!==remote)) throw Error('Host disconnected. Refresh the board.')
   return host
 }
+function assertHost(session,host) {
+  if (route(session)!==host) throw Error('Host changed. Refresh the board.')
+}
 const flags = host=>host ? ['-S',host.socket,'--autostart=false'] : []
 const run = async (host,...args)=>(await exec('rex',[...flags(host),...args],{env})).stdout
 const rex = (...args)=>run(route(args[0]==='session'?args[2]:args[args.indexOf('-s')+1]),...args)
@@ -70,20 +73,20 @@ function preview(lines) {
     .filter(line=>line && !/^[─━═│╭╰┌└\s]+$|^※ recap:|· .*tok · .*this turn$|^Session [\da-f]{8}$|% left · resets |^╰─|^π >/.test(line))
     .slice(-2).map(line=>line.slice(0,300))
 }
+function windowTab(session,block) {
+  for (const item of windows.values()) {
+    if (item.session!==session) continue
+    const tab = item.tabs.find(t=>t.id===block)
+    if (tab) return tab
+  }
+}
 async function status(session,block) {
   const {records} = await call(session,block,'program_status')
   const agent = records.find(r=>r.effective_app==='omp' && r.owner?.name==='omp')
   const updated = Math.max(0,...records.map(r=>Date.parse(r.updated_at)))
   const response = Math.max(0,...records.filter(r=>['blocked','error','done'].includes(r.state)).map(r=>Date.parse(r.updated_at)))
   // A preview is optional. Rejecting the entire window here detaches its live PTY.
-  const [lines,title] = await Promise.all([screenLines(session,block).then(preview).catch(()=>{
-    for (const item of windows.values()) {
-      if (item.session!==session) continue
-      const tab = item.tabs.find(t=>t.id===block)
-      if (tab) return tab.lines
-    }
-    return []
-  }),
+  const [lines,title] = await Promise.all([screenLines(session,block).then(preview).catch(()=>windowTab(session,block)?.lines ?? []),
     agent && !agent.title ? call(session,block,'title').catch(()=>null) : null])
   const ompTitle = agent?.title?.trim() || (title?.owner?.name==='omp' && title.owner.pid===agent.owner.pid ? title.title.trim() : '')
   const finished = Math.max(0,...records.filter(r=>r.state==='done').map(r=>Date.parse(r.updated_at)))
@@ -129,17 +132,14 @@ function watch(session) {
       try {
         const info = await status(session,block)
         if (pending.get(block)!==timer || watchers.get(session)!==child) return
-        for (const item of windows.values()) {
-          if (item.session!==session) continue
-          const tab = item.tabs.find(t=>t.id===block)
-          if (tab) {
-            Object.assign(tab,info)
-            send('status',block,info)
-            break
-          }
+        const tab = windowTab(session,block)
+        if (tab) {
+          Object.assign(tab,info)
+          send('status',block,info)
         }
-      } catch { send('refresh') }
-      finally { if (pending.get(block)===timer) pending.delete(block) }
+      } catch {
+        if (pending.get(block)===timer && watchers.get(session)===child && windowTab(session,block)) send('refresh')
+      } finally { if (pending.get(block)===timer) pending.delete(block) }
     },80)
     pending.set(block,timer)
   }
@@ -176,25 +176,39 @@ function windowItem(session,label,w) {
   const host = route(session)?.address || ''
   return {id:w.window_id,session,host,group:label || session.slice(-8),name:w.label,active:w.focused_block_id,tabs}
 }
-async function view({session_id:session,label},only,knownTabs) {
+async function view({session_id:session,label}) {
   const items = await sessionWindows(session)
   watch(session)
-  return Promise.all(items.filter(w=>!only || w.window_id===only).map(async w=>{
+  return Promise.all(items.map(async w=>{
     const item = windowItem(session,label,w)
-    // Opening needs current geometry, not another history query for each known pane.
-    item.tabs = await Promise.all(item.tabs.map(async tab=>{
-      const info = knownTabs?.find(t=>t.id===tab.id) ?? await status(session,tab.id)
-      return {...info,...tab}
-    }))
+    item.tabs = await Promise.all(item.tabs.map(async tab=>({...await status(session,tab.id),...tab})))
     return item
   }))
+}
+function emptyStatus() {
+  return {states:[],updated:0,response:0,finished:0,ompTitle:'',lines:[]}
+}
+function applyLayout(item,window) {
+  const {id,session,group,tabs} = item
+  listVersion++
+  if (!window) {
+    windows.delete(id)
+    for (const tab of tabs) detach(tab.id)
+    return
+  }
+  const state = windowItem(session,group,window)
+  const known = new Map(tabs.map(tab=>[tab.id,tab]))
+  state.tabs = state.tabs.map(tab=>({...(known.get(tab.id) ?? emptyStatus()),...tab}))
+  windows.set(id,state)
+  for (const tab of tabs) if (!state.tabs.some(t=>t.id===tab.id)) detach(tab.id)
+  for (const tab of state.tabs) if (!known.has(tab.id)) watch(session)(tab.id)
+  return state
 }
 ipcMain.handle('finish',async(_,id,session)=>{
   const item = windows.get(id)
   if (!item || item.session!==session) throw Error('Window changed. Refresh the board.')
   await rex('window','close','-s',session,id)
-  windows.delete(id)
-  for (const tab of item.tabs) detach(tab.id)
+  applyLayout(windows.get(id) ?? item)
 })
 // The cursor belongs to the same immutable VT snapshot as the initial paint.
 ipcMain.handle('history',async(_,id,block)=>{
@@ -318,8 +332,7 @@ ipcMain.handle('createWindow',async(_,{session,group,label,directory,omp,host})=
   listVersion++
   routes.set(target,server)
   const [active] = block_ids
-  const tab = {id:active,rect:[0,0,1,1],layer:0,name:'Pane 1',
-    states:[],updated:0,response:0,finished:0,ompTitle:'',lines:[]}
+  const tab = {id:active,rect:[0,0,1,1],layer:0,name:'Pane 1',...emptyStatus()}
   const state = {id,session:target,host:server?.address || '',group:(session?group:name) || target.slice(-8),
     name:name || `Window ${id.slice(-8)}`,active,tabs:[tab]}
   windows.set(id,state)
@@ -343,18 +356,21 @@ ipcMain.handle('shortcut',async(_,id,pane,action)=>{
   const item = windows.get(id)
   if (!item || !item.tabs.some(t=>t.id===pane)) throw Error('Window changed. Refresh and try again.')
   const {session} = item
+  const host = route(session)
   if (action==='right' || action==='below') {
     // Anchor by block, not the session focus (which another Rex client can change).
     await rex('split','-s',session,'-b',pane,`--split=${action}`)
   } else if (action==='pane' || action==='window') {
     const snapshot = await json('session','inspect',session)
     const current = snapshot.windows?.find(w=>w.window_id===id)
+    assertHost(session,host)
     if (snapshot.active_window_id!==id || current?.focused_block_id!==pane)
       throw Error('Rex focus changed. Select the pane again.')
     if (action==='pane') await rex('block','close','-s',session,pane)
     else await rex('window','close','-s',session,id)
   } else if (action==='o' || ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(action)) {
     await rex('block','focus','-s',session,pane)
+    assertHost(session,host)
     const direction = action==='o' ? {} : {direction:action.slice(5).toLowerCase()}
     await rex('api','call','-s',session,action==='o'?'session.focus_next_pane':'session.focus_direction',JSON.stringify({...direction,wrap:true}))
   } else if (/^[np0-9]$/.test(action)) {
@@ -366,22 +382,28 @@ ipcMain.handle('shortcut',async(_,id,pane,action)=>{
     if (!target) throw Error('No such window in this Rex session.')
     return {target:target.window_id}
   } else throw Error('Unknown shortcut')
-  const [state] = await view({session_id:session,label:item.group},id)
-  if (state) windows.set(id,state)
-  return {state}
+  assertHost(session,host)
+  const window = action==='window' ? undefined : (await sessionWindows(session)).find(w=>w.window_id===id)
+  assertHost(session,host)
+  const current = windows.get(id)
+  return {state:current && applyLayout(current,window)}
 })
 ipcMain.handle('change',async(_,id,block)=>{
   const item = windows.get(id)
   if (!item) throw Error('Refresh windows first')
-  const {session,group,tabs,active} = item
+  const {session,tabs,active} = item
+  const host = route(session)
   const pane = block || tabs.find(t=>t.id===active)?.id || tabs[0]?.id
   if (!tabs.some(t=>t.id===pane)) throw Error('No terminal pane in this window')
   if (block===null) await rex('split','-s',session,'-b',pane)
   else await rex('block','focus','-s',session,pane)
-  const [state] = await view({session_id:session,label:group},id,tabs)
-  if (!state) throw Error('Window closed')
-  windows.set(id,state)
-  return state
+  assertHost(session,host)
+  const window = (await sessionWindows(session)).find(w=>w.window_id===id)
+  assertHost(session,host)
+  const current = windows.get(id)
+  if (!window || !current) throw Error('Window closed')
+  if (block!==null && current!==item) return current
+  return applyLayout(current,window)
 })
 ipcMain.on('attach',(_,windowId,id,cols,rows)=>{
   const item = windows.get(windowId)
@@ -418,7 +440,7 @@ ipcMain.on('attach',(_,windowId,id,cols,rows)=>{
     send('output',id,data)
     if (restored) return
     if (data.includes('\x1b_Ga=t,') || data.includes('\x1b_Ga=T,')) restored = true
-    if (!restored && data.includes('\u{10eeee}') && item.tabs.find(t=>t.id===id)?.pid) {
+    if (!restored && data.includes('\u{10eeee}') && windows.get(windowId)?.tabs.find(t=>t.id===id)?.pid) {
       restored = true
       const width = child.cols, height = child.rows
       child.resize(width+1,height)

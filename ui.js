@@ -211,7 +211,7 @@ function count() {
   for (const key of Object.keys(saved)) if (key.startsWith('closed:')) totals[assignment(key.slice(7))]++
   totals.forEach((n,i)=>names.children[i].querySelector('span').textContent=n)
 }
-function selectBoard(index) {
+function selectBoard(index,restoreFocus=true) {
   if (selected!==index) tagFilter = ''
   selected = index
   save('selectedBoard',index)
@@ -219,7 +219,7 @@ function selectBoard(index) {
   applyTags()
   names.children[index].scrollIntoView({inline:'nearest',block:'nearest'})
   window.scrollTo(0,0)
-  restoreSelection()
+  if (restoreFocus) restoreSelection()
 }
 function addTab(name,index) {
   const button = document.createElement('button')
@@ -609,6 +609,52 @@ document.addEventListener('keydown',e=>{
     next.scrollIntoView({block:'nearest'})
   }
 })
+let shortcutBatch
+async function queueShortcut(keys,action,pane) {
+  if (shortcutBatch) {
+    shortcutBatch.actions.push(action)
+    return
+  }
+  const batch = {keys,actions:[]}
+  shortcutBatch = batch
+  try {
+    do {
+      const focused = await batch.keys.run(batch,action,pane)
+      if (shortcutBatch!==batch) break
+      if (!focused) {
+        batch.keys.reset()
+        break
+      }
+      if (!batch.actions.length) break
+      action = batch.actions.shift()
+      pane = batch.keys.active()
+    } while (pane)
+  } catch (error) {
+    if (shortcutBatch===batch) {
+      batch.keys.reset()
+      batch.keys.error(error)
+    }
+  } finally {
+    if (shortcutBatch===batch) shortcutBatch = undefined
+  }
+}
+document.addEventListener('keydown',event=>{
+  const batch = shortcutBatch
+  if (!batch || batch.keys.key(event,batch.keys.active(),true)) return
+  event.preventDefault()
+  event.stopPropagation()
+},true)
+for (const type of ['beforeinput','paste']) {
+  document.addEventListener(type,event=>{
+    if (!shortcutBatch?.keys.contains(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
+  },true)
+}
+document.addEventListener('focusin',event=>{
+  if (shortcutBatch && !shortcutBatch.keys.contains(event.target)) shortcutBatch.keys.cancel()
+})
+window.addEventListener('blur',()=>shortcutBatch?.keys.cancel())
 function create({id,name,session,host}) {
   let rexName = name
   const card = document.querySelector('template').content.firstElementChild.cloneNode(true)
@@ -623,7 +669,8 @@ function create({id,name,session,host}) {
   let group
   const title = $('.title'), expand = $('.expand'), screen = $('.screen')
   let term, active, tabs, opened = false
-  let pendingPane
+  let pendingPane, pendingSplit
+  let opening
   const viewers = new Map()
   const editor = $('.rename')
   const clock = $('time')
@@ -668,63 +715,127 @@ function create({id,name,session,host}) {
     }
   }
   const hint = $('.shortcut')
-  let prefix = false, confirmation, busy = false
+  let prefix = false, confirmation
   function resetKeys() {
     prefix = false
     confirmation = null
     hint.textContent = ''
   }
-  async function shortcut(action,pane) {
-    busy = true
-    try {
-      const {target,state} = await board.shortcut(id,pane,action)
-      if (target && target!==id) {
-        if (!cards.has(target)) await refreshWindows()
-        const next = cards.get(target)
-        if (!next) throw Error('Window no longer available')
-        const big = card.classList.contains('big')
-        close()
-        if (assignment(target)!==selected) selectBoard(assignment(target))
-        else if (!matchesTags(target)) { tagFilter = ''; applyTags() }
-        await next.open(undefined,big)
-        return
-      }
-      if (!state && !target) { await refreshWindows(); return }
-      if (state && card.isConnected) render(state)
-      term?.focus()
-    } catch(e) { $('.error').textContent = e.message }
-    finally { busy = false }
+  function beginSplit(action,pane) {
+    if (!host || !card.classList.contains('big') || (action!=='right' && action!=='below')) return
+    const tab = tabs.find(t=>t.id===pane)
+    if (!tab) return
+    const {rect} = tab
+    const [x,y,w,h] = rect
+    const el = document.createElement('div')
+    el.className = 'splitPending'
+    // Cover just the new half until Rex supplies actual geometry. Do not resize
+    // the live terminal based on a guess.
+    placePane(el,action==='right' ? [x+w/2,y,w/2,h] : [x,y+h/2,w,h/2])
+    showConnecting(el)
+    screen.append(el)
+    function clear() {
+      if (pendingSplit?.el!==el) return
+      pendingSplit = undefined
+      el.remove()
+    }
+    pendingSplit = {el,pane,rect,clear}
+    return clear
   }
-  // Intercept physical keys before xterm turns them into application/Kitty sequences.
-  function prefixKey(event,block) {
+  function armPrefix() {
+    prefix = true
+    hint.textContent = 'Ctrl+B   % Right   " Below   Arrows / o Pane   n / p / 1–9 Window   x Kill pane   & Kill window'
+  }
+  function ownsBatch() {
+    return shortcutBatch?.keys===keys
+  }
+  function cancelKeys() {
+    resetKeys()
+    pendingSplit?.clear()
+    if (ownsBatch()) shortcutBatch = undefined
+  }
+  function hasPane(pane) {
+    return opened && card.isConnected && !card.hidden && active===pane && !!term
+  }
+  async function shortcut(batch,action,pane) {
+    if (!hasPane(pane)) return false
+    opening = undefined
+    const clearSplit = beginSplit(action,pane)
+    const {target,state} = await board.shortcut(id,pane,action).finally(clearSplit)
+    if (shortcutBatch!==batch) return false
+    if (target && target!==id) {
+      if (!cards.has(target)) await refreshWindows({restoreFocus:false})
+      if (shortcutBatch!==batch) return false
+      const next = cards.get(target)
+      if (!next) throw Error('Window no longer available')
+      const big = card.classList.contains('big')
+      const armed = prefix
+      // Transfer ownership before close() cancels this card's shortcuts.
+      batch.keys = next.keys
+      close()
+      if (assignment(target)!==selected) selectBoard(assignment(target),false)
+      else if (!matchesTags(target)) { tagFilter = ''; applyTags() }
+      if (armed) next.keys.arm()
+      return await next.open(undefined,big) && shortcutBatch===batch
+    }
+    if (!state && !target) {
+      resetKeys()
+      await refreshWindows()
+      return false
+    }
+    if (state && card.isConnected) render(state)
+    return keys.focus()
+  }
+  function backquote(event) {
+    return !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing &&
+      (event.altKey ? event.code==='Backquote' : event.key==='`')
+  }
+  // Intercept keys before xterm encodes them for the pane.
+  function prefixKey(event,block,pending=false) {
     const key = event.key
     const start = event.ctrlKey && !event.metaKey && !event.altKey && key.toLowerCase()==='b'
-    if (!start && !prefix && !confirmation) return false
+    if (!start && !prefix && !confirmation && !pending) return false
     if (['Shift','Control','Meta','Alt'].includes(key)) return false
     event.preventDefault()
     event.stopPropagation()
-    if (busy || event.repeat) return true
-    if (confirmation) {
+    if (event.repeat || event.isComposing) return true
+    if (pending && backquote(event) && !event.altKey) {
+      close()
+      title.focus()
+    } else if (pending && key==='Escape') {
+      shortcutBatch.actions.length = 0
+      resetKeys()
+    } else if (confirmation) {
       const {action,pane} = confirmation
       resetKeys()
-      if (key.toLowerCase()==='y') shortcut(action,pane)
+      if (key.toLowerCase()==='y' && hasPane(pane)) queueShortcut(keys,action,pane)
     } else if (!prefix) {
-      prefix = true
-      hint.textContent = 'Ctrl+B   % Right   " Below   Arrows / o Pane   n / p / 1–9 Window   x Kill pane   & Kill window'
+      if (start) armPrefix()
     } else {
       resetKeys()
-      if (start) board.input(block,'\x02\x02')
-      else if (key==='%' || key==='"') shortcut(key==='%'?'right':'below',block)
-      else if (/^[onp0-9]$/.test(key) || key.startsWith('Arrow')) shortcut(key,block)
-      else if (key==='x' || key==='&') {
-        const action = key==='x'?'pane':'window'
-        confirmation = {action,pane:block}
-        const target = action==='pane' ? tabs.find(t=>t.id===block)?.name : `window “${name}” and all its panes`
-        hint.textContent = `Kill ${target}? This ends running programs. (y/n)`
-      } else if (key==='d') {close();title.focus()}
-      else if (key==='?') board.input(block,'\x02?')
+      if (key==='%' || key==='"') queueShortcut(keys,key==='%'?'right':'below',block)
+      else if (/^[onp0-9]$/.test(key) || key.startsWith('Arrow')) queueShortcut(keys,key,block)
+      else if (key==='d') {close();title.focus()}
+      else if (!pending) {
+        if (start) board.input(block,'\x02\x02')
+        else if (key==='x' || key==='&') {
+          const action = key==='x'?'pane':'window'
+          confirmation = {action,pane:block}
+          const target = action==='pane' ? tabs.find(t=>t.id===block)?.name : `window “${name}” and all its panes`
+          hint.textContent = `Kill ${target}? This ends running programs. (y/n)`
+        } else if (key==='?') board.input(block,'\x02?')
+      } else if (start) armPrefix()
     }
     return true
+  }
+  const keys = {
+    active:()=>active, contains:node=>screen.contains(node), key:prefixKey, run:shortcut,
+    reset:resetKeys, cancel:cancelKeys, arm:armPrefix, error:error=>{ $('.error').textContent = error.message },
+    focus() {
+      if (!hasPane(active)) return false
+      term.focus()
+      return document.activeElement===term.textarea
+    }
   }
   for (const handle of [$('.group'),$('section')]) {
     handle.draggable = true
@@ -891,7 +1002,8 @@ function create({id,name,session,host}) {
     const working = summarize(tabs.flatMap(t=>t.states)) === 'working'
     const lane = lanes[done ? 2 : working ? 0 : 1]
     if (card.parentNode !== lane) {
-      const focused = card.contains(document.activeElement) ? document.activeElement : null
+      const focused = card.contains(document.activeElement) &&
+        (!ownsBatch() || document.activeElement===term?.textarea) ? document.activeElement : null
       lane.append(card)
       focused?.focus({preventScroll:true})
       count()
@@ -921,12 +1033,14 @@ function create({id,name,session,host}) {
     if (current) $('.tabs').scrollLeft = current.offsetLeft - $('.tabs').firstChild.offsetLeft
   }
   function size(big) {
-    resetKeys()
+    if (!big) pendingSplit?.clear()
+    if (!ownsBatch()) resetKeys()
     card.classList.toggle('big',big)
     expand.textContent = big?'Restore':'⤢'
     expand.title = big?'Restore':'Expand'
   }
   function removePane(block) {
+    if (pendingSplit?.pane===block) pendingSplit.clear()
     if (pendingPane===block) {
       pendingPane = undefined
       connecting.close()
@@ -941,7 +1055,13 @@ function create({id,name,session,host}) {
     viewer.el.remove()
   }
   function close(dispose=false) {
+    cancelKeys()
+    opening = undefined
     opened = false
+    if (pendingPane) {
+      pendingPane = undefined
+      connecting.close()
+    }
     for (const [block,viewer] of viewers) {
       if (dispose) { removePane(block); continue }
       if (parked.has(block)) continue
@@ -953,6 +1073,17 @@ function create({id,name,session,host}) {
     term = null
     size(false)
     render({active,tabs})
+  }
+  function placePane(el,[x,y,w,h]) {
+    Object.assign(el.style,{left:`${100*x}%`,top:`${100*y}%`,width:`${100*w}%`,height:`${100*h}%`})
+  }
+  function showConnecting(el) {
+    const status = document.createElement('span')
+    status.className = 'paneStatus'
+    status.setAttribute('role','status')
+    status.textContent = 'Connecting…'
+    el.append(status)
+    return status
   }
   function mountPane(block) {
     const el = document.createElement('div')
@@ -984,6 +1115,8 @@ function create({id,name,session,host}) {
     const images = new ImageAddon({storageLimit:32,enableSizeReports:false})
     const viewer = {terminal,observer,el,fit,images,release:()=>removePane(block)}
     let more = true, loading = false
+    el.setAttribute('aria-busy','true')
+    const status = host ? showConnecting(el) : undefined
     async function loadOlder() {
       const buffer = terminal.buffer.active
       if (!more || loading || !el.isConnected || buffer.type!=='normal' ||
@@ -1028,7 +1161,7 @@ function create({id,name,session,host}) {
     terminal.onScroll(y=>{
       const buffer = terminal.buffer.active
       latest.hidden = buffer.type!=='normal' || y>=buffer.baseY
-      if (!latest.hidden && y<=terminal.rows*2 && el.style.opacity!=='0') loadOlder()
+      if (!latest.hidden && y<=terminal.rows*2 && !el.hasAttribute('aria-busy')) loadOlder()
     })
     el.addEventListener('wheel',event=>{
       if (event.deltaY<0 && !terminal.buffer.active.viewportY && terminal.modes.mouseTrackingMode==='none') loadOlder()
@@ -1041,35 +1174,41 @@ function create({id,name,session,host}) {
           if (!viewers.size) close()
           $('.error').textContent = 'Pane disconnected. Select its tab to reconnect.'
         }
-      } else if (el.style.opacity==='0') {
+      } else if (el.hasAttribute('aria-busy')) {
+        if (!data) return
         terminal.write(data,()=>{
-          if (el.style.opacity==='0') {
+          if (el.hasAttribute('aria-busy')) {
             terminal.scrollToBottom()
-            el.style.opacity = ''
+            el.removeAttribute('aria-busy')
+            status?.remove()
             if (pendingPane===block) {
               pendingPane = undefined
               connecting.close()
               terminal.focus()
             }
+            if (parked.has(block)) trimCache()
           }
         })
       } else if (parked.has(block)) terminal.write(data,trimCache)
       else terminal.write(data)
     })
-    el.style.opacity = '0'
     terminal.open(el)
     terminal.loadAddon(images)
     terminal.onResize(({cols,rows})=>board.resize(block,cols,rows))
     terminal.onData(data=>board.input(block,data))
-    terminal.textarea.addEventListener('blur',resetKeys)
+    terminal.textarea.addEventListener('blur',()=>{
+      if (!ownsBatch()) resetKeys()
+    })
     terminal.textarea.addEventListener('focus',()=>{
       if (active===block) return
+      cancelKeys()
       active = block
       term = terminal
       render({active,tabs})
       board.focusPane(id,block).catch(error=>{ $('.error').textContent = error.message })
     })
     terminal.attachCustomKeyEventHandler(event=>{
+      if (shortcutBatch) return false
       if (event.type!=='keydown') return true
       if (prefixKey(event,block)) return false
       if (event.shiftKey && event.key==='PageUp' && !terminal.buffer.active.viewportY && more) {
@@ -1084,8 +1223,7 @@ function create({id,name,session,host}) {
         terminal.scrollToBottom()
         return false
       }
-      if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.isComposing &&
-          (event.altKey ? event.code==='Backquote' : event.key==='`')) {
+      if (backquote(event)) {
         event.preventDefault()
         if (event.altKey) board.input(block,'`')
         else queueMicrotask(()=>{ close(); title.focus() })
@@ -1108,12 +1246,15 @@ function create({id,name,session,host}) {
   function syncPanes() {
     const layer = tabs.find(t=>t.id===active)?.layer
     const visible = tabs.filter(t=>t.layer===layer)
+    if (pendingSplit) {
+      const {pane,rect,clear} = pendingSplit
+      if (!visible.find(t=>t.id===pane)?.rect.every((v,i)=>v===rect[i])) clear()
+    }
     for (const block of viewers.keys()) if (!visible.some(t=>t.id===block)) removePane(block)
     for (const tab of visible) {
       const existing = viewers.get(tab.id)
       const {terminal,el,observer,fit} = existing || mountPane(tab.id)
-      const [x,y,w,h] = tab.rect
-      Object.assign(el.style,{left:`${100*x}%`,top:`${100*y}%`,width:`${100*w}%`,height:`${100*h}%`})
+      placePane(el,tab.rect)
       if (!existing || parked.delete(tab.id)) {
         if (existing) {
           screen.append(el)
@@ -1135,20 +1276,43 @@ function create({id,name,session,host}) {
     if (!term) { opened = false; size(false) }
   }
   async function open(block,big=false,initialState) {
+    const batch = ownsBatch() ? shortcutBatch : undefined
+    const request = Symbol()
+    opening = request
     try {
+      // Show cached panes while Rex checks focus and layout. Only a known
+      // single pane can start without a cached terminal.
+      if (host && !initialState && block===undefined && card.isConnected && !card.hidden) {
+        const selected = tabs.find(t=>t.id===active)
+        if (selected && (tabs.length===1 || tabs.every(t=>t.layer!==selected.layer || viewers.has(t.id)))) {
+          if (big) size(true)
+          opened = true
+          render({active,tabs})
+          term.focus()
+          const state = await board.change(id)
+          if (opening!==request || !opened || (batch && shortcutBatch!==batch)) return
+          const focused = screen.contains(document.activeElement)
+          render(state)
+          if (focused) term?.focus()
+          return document.activeElement===term?.textarea
+        }
+      }
       const state = initialState ?? await board.change(id,block)
+      if (opening!==request || (batch && shortcutBatch!==batch)) return
       if (!card.isConnected || card.hidden) return
       if (!state.tabs.some(t=>t.id===state.active)) throw Error('Select a terminal pane.')
       if (big) size(true)
       opened = true
       render(state)
-      if (!initialState) term.focus()
-    } catch(e) { $('.error').textContent = e.message }
+      if (!initialState) return keys.focus()
+    } catch(e) {
+      if (opening===request) $('.error').textContent = e.message
+    }
   }
   async function expandNew(state) {
     await open(undefined,true,state)
     if (!connecting.open) return
-    if (term && viewers.get(active).el.style.opacity==='0') pendingPane = active
+    if (term && viewers.get(active).el.hasAttribute('aria-busy')) pendingPane = active
     else {
       connecting.close()
       term?.focus()
@@ -1160,8 +1324,8 @@ function create({id,name,session,host}) {
   }
   $('.add').onclick = () => open(null)
   expand.onclick = () => card.classList.contains('big') ? size(false) : open(undefined,true)
-  return {host,get name(){return name},get group(){return group},
-    render,filter,open,expand:expandNew,back(){pendingPane = undefined;close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
+  return {host,keys,get name(){return name},get group(){return group},
+    render,filter,open,expand:expandNew,back(){close();title.focus()},remove(){rememberNeighbor(card);close(true);card.remove()},
     update(block,info) {
       const tab = tabs.find(t=>t.id===block)
       if (tab && (!info.updated || info.updated>=tab.updated)) {
@@ -1184,7 +1348,7 @@ function renderCard(state) {
   cards.get(state.id).render(state)
 }
 let refreshId = 0
-async function refreshWindows() {
+async function refreshWindows({restoreFocus=true} = {}) {
   const request = ++refreshId
   refresh.disabled = true
   try {
@@ -1196,7 +1360,7 @@ async function refreshWindows() {
     const initial = !cards.size
     for (const [id,card] of cards) if (!items.some(s=>s.id===id)) {card.remove();cards.delete(id)}
     for (const state of items) renderCard(state)
-    if (initial || previous!==saved[selectionKey()]) restoreSelection()
+    if (restoreFocus && (initial || previous!==saved[selectionKey()])) restoreSelection()
     document.querySelector('#total').textContent = items.length
     document.querySelector('.error').textContent = warning
     count()

@@ -37,8 +37,11 @@ article{display:flex;flex-direction:column}article h2{flex:none}
 .composer button:disabled{opacity:.55}
 .screen{position:relative}
 .screen:not(:empty){padding:0}
-.pane{position:absolute;padding:5px;border:1px solid #31343a;overflow:hidden}
+.pane,.splitPending{position:absolute;padding:5px;border:1px solid #31343a;overflow:hidden;isolation:isolate;background:#0a0b0d}
+.splitPending{pointer-events:none}
 .pane:focus-within{border-color:#828fff}
+.pane[aria-busy=true]>.xterm{opacity:0}
+.paneStatus{position:absolute;top:12px;left:12px;color:#adb4ff}
 .card:has(.title:focus-visible){outline:2px solid #909bff;outline-offset:1px}
 .title:focus-visible{outline:none}
 .rename{margin:0;padding:3px;min-width:0;flex:1}
